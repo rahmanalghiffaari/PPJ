@@ -332,8 +332,13 @@ def train_and_evaluate(
     n_duplicates = int(df_raw.duplicated().sum())
     df = df_raw.drop_duplicates().reset_index(drop=True)
 
+    try:
+        rel_source = data_path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        rel_source = data_path.name
+
     data_audit = {
-        "source_file": str(data_path),
+        "source_file": rel_source,
         "raw_rows": n_raw,
         "duplicate_rows_removed": n_duplicates,
         "clean_rows": int(len(df)),

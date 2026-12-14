@@ -1,16 +1,26 @@
-"""Leak-free preprocessing components, pipeline factories, and data-leakage verification."""
+"""Leak-free preprocessing components, pipeline factories, self-healing loader, and leakage audit."""
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import (
+    ExtraTreesClassifier,
+    GradientBoostingClassifier,
+    RandomForestClassifier,
+)
 from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.svm import SVC
 
 TARGET_COL = "HeartDisease"
 
@@ -56,6 +66,8 @@ class ClinicalValueSanitizer(BaseEstimator, TransformerMixin):
     1. No statistics are learned across rows (zero leakage risk).
     2. Training, CV validation folds, hold-out test data, and live Streamlit predictions
        apply the exact same domain cleaning rule (zero training-serving skew).
+    3. Safe across both pandas 2.x and pandas 3.x (explicit float casting before NaN assignment,
+       numeric coercion for messy CSV uploads, and whitespace trimming for categoricals).
     """
 
     def __init__(self, zero_as_nan_cols: Tuple[str, ...] = ("RestingBP", "Cholesterol")):
@@ -71,10 +83,21 @@ class ClinicalValueSanitizer(BaseEstimator, TransformerMixin):
         else:
             X_out = X.copy()
 
+        # Coerce numeric columns cleanly to float so NaN assignment never raises dtype errors
+        for col in CONTINUOUS_FEATURES + BINARY_FEATURES:
+            if col in X_out.columns:
+                X_out[col] = pd.to_numeric(X_out[col], errors="coerce").astype(float)
+
         for col in self.zero_as_nan_cols:
             if col in X_out.columns:
-                X_out[col] = pd.to_numeric(X_out[col], errors="coerce")
                 X_out.loc[X_out[col] <= 0, col] = np.nan
+
+        # Strip accidental whitespace in categorical inputs (e.g., from uploaded CSVs)
+        for col in CATEGORICAL_FEATURES:
+            if col in X_out.columns:
+                X_out[col] = X_out[col].map(
+                    lambda v: v.strip() if isinstance(v, str) else v
+                )
 
         return X_out
 
@@ -121,6 +144,61 @@ def build_model_pipeline(classifier) -> Pipeline:
             ("classifier", classifier),
         ]
     )
+
+
+def _instantiate_locked_classifier(
+    model_name: str, best_params: Dict[str, Any], random_state: int = 42
+):
+    """Instantiate the locked winning estimator class from report metadata."""
+    params = dict(best_params)
+    if model_name == "Gradient Boosting":
+        return GradientBoostingClassifier(random_state=random_state, **params)
+    if model_name == "Random Forest":
+        return RandomForestClassifier(random_state=random_state, n_jobs=1, **params)
+    if model_name == "Extra Trees":
+        return ExtraTreesClassifier(random_state=random_state, n_jobs=1, **params)
+    if model_name == "Logistic Regression":
+        return LogisticRegression(max_iter=1000, random_state=random_state, **params)
+    if model_name == "SVM (RBF)":
+        return SVC(probability=True, random_state=random_state, **params)
+    if model_name == "K-Nearest Neighbors":
+        return KNeighborsClassifier(**params)
+    raise ValueError(f"Model tidak dikenal: {model_name}")
+
+
+def rebuild_locked_production_pipeline(
+    data_path: str | Path,
+    report: Dict[str, Any],
+) -> Pipeline:
+    """Deterministically refit the locked winning Pipeline strictly on X_train ONLY.
+
+    Used as an automatic self-healing fallback on Streamlit Community Cloud if `model.pkl`
+    cannot be unpickled cleanly across different Python / scikit-learn / NumPy versions.
+    Preserves 100% zero data leakage because it reproduces the exact stratified split
+    and fits exclusively on X_train (never touching X_test).
+    """
+    df = pd.read_csv(data_path).drop_duplicates().reset_index(drop=True)
+    X = df[ALL_FEATURES].copy()
+    y = df[TARGET_COL].copy()
+
+    split_cfg = report["split_summary"]
+    X_train, _, y_train, _ = train_test_split(
+        X,
+        y,
+        test_size=float(split_cfg["test_size"]),
+        random_state=int(split_cfg["random_state"]),
+        stratify=y,
+    )
+
+    sel = report["selected_model"]
+    clf = _instantiate_locked_classifier(
+        model_name=sel["name"],
+        best_params=sel["best_params"],
+        random_state=int(split_cfg["random_state"]),
+    )
+    pipeline = build_model_pipeline(clf)
+    pipeline.fit(X_train, y_train)
+    return pipeline
 
 
 def get_transformed_feature_names(fitted_pipeline: Pipeline) -> List[str]:

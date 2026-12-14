@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import re
 import sys
+import warnings
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 import streamlit as st
+from sklearn.exceptions import InconsistentVersionWarning
 
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
@@ -45,7 +50,10 @@ from src.metadata import (  # noqa: E402
     RAW_COMBINED_ROWS,
     SOURCE_COHORTS,
 )
-from src.pipeline_utils import ALL_FEATURES  # noqa: E402
+from src.pipeline_utils import (  # noqa: E402
+    ALL_FEATURES,
+    rebuild_locked_production_pipeline,
+)
 
 # ------------------------------------------------------------------
 # Page Config (WAJIB menjadi perintah Streamlit pertama)
@@ -134,6 +142,30 @@ st.markdown(
 
 
 # ------------------------------------------------------------------
+# Kompatibilitas Versi Streamlit (width="stretch" vs use_container_width)
+# ------------------------------------------------------------------
+def _supports_width_stretch(func) -> bool:
+    try:
+        parts = [int(p) for p in re.findall(r"\d+", st.__version__)[:2]]
+        ver = tuple(parts) if len(parts) == 2 else (1, 0)
+        return ver >= (1, 50) and "width" in inspect.signature(func).parameters
+    except Exception:
+        return False
+
+
+DF_WIDTH_KW: Dict[str, Any] = (
+    {"width": "stretch"}
+    if _supports_width_stretch(st.dataframe)
+    else {"use_container_width": True}
+)
+PLOTLY_WIDTH_KW: Dict[str, Any] = (
+    {"width": "stretch"}
+    if _supports_width_stretch(st.plotly_chart)
+    else {"use_container_width": True}
+)
+
+
+# ------------------------------------------------------------------
 # Cached Resource & Artifact Loaders
 # ------------------------------------------------------------------
 @st.cache_data
@@ -154,14 +186,56 @@ def load_test_predictions() -> pd.DataFrame:
 
 
 @st.cache_resource
-def load_production_model():
-    return joblib.load(ROOT_DIR / "model.pkl")
+def load_production_model(_report: Dict[str, Any]) -> Tuple[Any, str]:
+    """Load model.pkl safely with automatic zero-leakage fallback on version mismatch.
+
+    Guarantees zero unpickling crashes on Streamlit Community Cloud even if cloud
+    Python / scikit-learn / NumPy versions differ from the local training environment.
+    """
+    model_path = ROOT_DIR / "model.pkl"
+    smoke_df = pd.DataFrame(
+        [
+            {
+                "Age": 55,
+                "Sex": "M",
+                "ChestPainType": "ASY",
+                "RestingBP": 0,
+                "Cholesterol": 0,
+                "FastingBS": 1,
+                "RestingECG": "ST",
+                "MaxHR": 130,
+                "ExerciseAngina": "Y",
+                "Oldpeak": 1.5,
+                "ST_Slope": "Flat",
+            }
+        ]
+    )
+
+    if model_path.exists():
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", InconsistentVersionWarning)
+                loaded = joblib.load(model_path)
+            has_version_mismatch = any(
+                issubclass(w.category, InconsistentVersionWarning) for w in caught
+            )
+            if not has_version_mismatch:
+                prob = float(loaded.predict_proba(smoke_df[ALL_FEATURES])[0, 1])
+                if 0.0 <= prob <= 1.0 and np.isfinite(prob):
+                    return loaded, "model.pkl"
+        except Exception:
+            pass
+
+    rebuilt = rebuild_locked_production_pipeline(
+        data_path=ROOT_DIR / "kagglecolab" / "heart.csv",
+        report=_report,
+    )
+    return rebuilt, "rebuilt deterministik (X_train)"
 
 
 def ensure_artifacts_exist() -> bool:
     required = [
         ROOT_DIR / "kagglecolab" / "heart.csv",
-        ROOT_DIR / "model.pkl",
         ROOT_DIR / "artifacts" / "training_report.json",
         ROOT_DIR / "artifacts" / "test_predictions.csv",
     ]
@@ -169,7 +243,7 @@ def ensure_artifacts_exist() -> bool:
     if missing:
         st.error(
             f"File artefak berikut belum ditemukan: `{', '.join(missing)}`. "
-            "Jalankan `python train.py` terlebih dahulu untuk melatih model dan menghasilkan laporan audit."
+            "Jalankan `python train.py` terlebih dahulu untuk menghasilkan artefak evaluasi dan audit."
         )
         return False
     return True
@@ -317,7 +391,7 @@ def render_overview(df: pd.DataFrame, report: Dict[str, Any]) -> None:
             },
         ]
     )
-    st.dataframe(fixes_df, width="stretch", hide_index=True)
+    st.dataframe(fixes_df, hide_index=True, **DF_WIDTH_KW)
 
 
 def render_business_understanding(report: Dict[str, Any]) -> None:
@@ -367,7 +441,7 @@ def render_business_understanding(report: Dict[str, Any]) -> None:
                 },
             ]
         )
-        st.dataframe(mapping_df, width="stretch", hide_index=True)
+        st.dataframe(mapping_df, hide_index=True, **DF_WIDTH_KW)
 
     with col_right:
         st.subheader("Asimetri Biaya Kesalahan Klinis")
@@ -404,7 +478,7 @@ def render_business_understanding(report: Dict[str, Any]) -> None:
                 {"Kriteria": "Integritas Anti-Data Leakage", "Target": "7/7 Audit PASS", "Capaian Aktual": "7/7 PASS" if report["leakage_audit"]["all_passed"] else "FAIL", "Status": "✅ Terverifikasi"},
             ]
         )
-        st.dataframe(criteria_df, width="stretch", hide_index=True)
+        st.dataframe(criteria_df, hide_index=True, **DF_WIDTH_KW)
 
         st.warning(
             "**Batasan Klinis & Etika:** Aplikasi ini dirancang sebagai *Clinical Decision Support / Skrining Awal* "
@@ -435,10 +509,10 @@ def render_data_understanding(df: pd.DataFrame, report: Dict[str, Any]) -> None:
     with tab1:
         c1, c2 = st.columns([1.1, 1])
         with c1:
-            st.plotly_chart(plot_cohort_composition(SOURCE_COHORTS), width="stretch")
+            st.plotly_chart(plot_cohort_composition(SOURCE_COHORTS), **PLOTLY_WIDTH_KW)
         with c2:
             st.subheader("Komposisi 5 Kohort UCI")
-            st.dataframe(pd.DataFrame(SOURCE_COHORTS), width="stretch", hide_index=True)
+            st.dataframe(pd.DataFrame(SOURCE_COHORTS), hide_index=True, **DF_WIDTH_KW)
             st.info(
                 "Penggabungan 5 rumah sakit lintas negara (AS, Hungaria, Swiss) membuat dataset kaya variasi klinis, "
                 "namun juga memunculkan **perbedaan protokol pencatatan** — misalnya kohort *Switzerland* tidak mencatat "
@@ -446,7 +520,7 @@ def render_data_understanding(df: pd.DataFrame, report: Dict[str, Any]) -> None:
             )
 
         st.subheader("Kamus Lengkap 11 Fitur Klinis + 1 Target")
-        st.dataframe(pd.DataFrame(FEATURE_DICTIONARY), width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(FEATURE_DICTIONARY), hide_index=True, **DF_WIDTH_KW)
 
     with tab2:
         audit = report["data_audit"]
@@ -465,7 +539,7 @@ def render_data_understanding(df: pd.DataFrame, report: Dict[str, Any]) -> None:
 
         col_a, col_b = st.columns([1.1, 1])
         with col_a:
-            st.plotly_chart(plot_cholesterol_anomaly(df), width="stretch")
+            st.plotly_chart(plot_cholesterol_anomaly(df), **PLOTLY_WIDTH_KW)
         with col_b:
             st.subheader("Mengapa Temuan Anomali Ini Sangat Kritis?")
             st.markdown(
@@ -489,18 +563,18 @@ def render_data_understanding(df: pd.DataFrame, report: Dict[str, Any]) -> None:
             )
 
         st.subheader("Statistik Deskriptif Fitur Numerik (Mentah)")
-        st.dataframe(df.describe().T.round(2), width="stretch")
+        st.dataframe(df.describe().T.round(2), **DF_WIDTH_KW)
 
     with tab3:
         col_t1, col_t2 = st.columns([1, 1.2])
         with col_t1:
-            st.plotly_chart(plot_target_distribution(df), width="stretch")
+            st.plotly_chart(plot_target_distribution(df), **PLOTLY_WIDTH_KW)
             st.caption(
                 "Distribusi kelas target adalah **508 positif (55,34%)** vs **410 negatif (44,66%)** — "
                 "rasio 1,24 : 1 yang tergolong **relatif seimbang** (tidak termasuk *severe imbalance*)."
             )
         with col_t2:
-            st.plotly_chart(plot_correlation_heatmap(df), width="stretch")
+            st.plotly_chart(plot_correlation_heatmap(df), **PLOTLY_WIDTH_KW)
 
         st.markdown("---")
         c_num, c_cat = st.columns(2)
@@ -518,7 +592,7 @@ def render_data_understanding(df: pd.DataFrame, report: Dict[str, Any]) -> None:
             )
             st.plotly_chart(
                 plot_numeric_feature_distribution(df, num_choice, exclude_zero=excl_zero),
-                width="stretch",
+                **PLOTLY_WIDTH_KW,
             )
 
         with c_cat:
@@ -528,7 +602,7 @@ def render_data_understanding(df: pd.DataFrame, report: Dict[str, Any]) -> None:
                 ["ST_Slope", "ChestPainType", "ExerciseAngina", "Sex", "FastingBS", "RestingECG"],
                 key="eda_cat_choice",
             )
-            st.plotly_chart(plot_categorical_risk_rate(df, cat_choice), width="stretch")
+            st.plotly_chart(plot_categorical_risk_rate(df, cat_choice), **PLOTLY_WIDTH_KW)
 
     with tab4:
         st.subheader("Pratinjau Dataset `heart.csv`")
@@ -546,7 +620,7 @@ def render_data_understanding(df: pd.DataFrame, report: Dict[str, Any]) -> None:
         else:
             view_df = df
         st.write(f"Menampilkan **{len(view_df)}** baris data:")
-        st.dataframe(view_df.head(100), width="stretch")
+        st.dataframe(view_df.head(100), **DF_WIDTH_KW)
 
 
 def render_data_preparation(report: Dict[str, Any]) -> None:
@@ -622,7 +696,7 @@ def render_data_preparation(report: Dict[str, Any]) -> None:
         }
         for c in audit["checks"]
     ]
-    st.dataframe(pd.DataFrame(audit_rows), width="stretch", hide_index=True)
+    st.dataframe(pd.DataFrame(audit_rows), hide_index=True, **DF_WIDTH_KW)
 
     st.subheader("🔬 Pembuktian Matematis: Statistik Imputer & Scaler Murni dari X_train")
     st.write(
@@ -648,7 +722,7 @@ def render_data_preparation(report: Dict[str, Any]) -> None:
                 else "❌ Tidak",
             }
         )
-    st.dataframe(pd.DataFrame(proof_rows), width="stretch", hide_index=True)
+    st.dataframe(pd.DataFrame(proof_rows), hide_index=True, **DF_WIDTH_KW)
 
     st.markdown("---")
     st.subheader("⚖️ Perbandingan Alur SALAH (Leaky) vs Alur BENAR (Clean)")
@@ -685,7 +759,7 @@ def render_data_preparation(report: Dict[str, Any]) -> None:
         )
 
     demo = report["leakage_education_demo"]
-    st.plotly_chart(plot_leakage_demo(demo), width="stretch")
+    st.plotly_chart(plot_leakage_demo(demo), **PLOTLY_WIDTH_KW)
     st.caption(f"💡 **Catatan Edukasi:** {demo['note']}")
 
 
@@ -703,7 +777,7 @@ def render_modeling(report: Dict[str, Any]) -> None:
         f"Seluruh preprocessing dijalankan secara terisolasi di dalam setiap fold CV."
     )
 
-    st.plotly_chart(plot_cv_model_comparison(comp), width="stretch")
+    st.plotly_chart(plot_cv_model_comparison(comp), **PLOTLY_WIDTH_KW)
 
     st.subheader("🏆 Model Terpilih Berdasarkan Cross-Validation (Sebelum Membuka Test Set)")
     st.success(
@@ -735,7 +809,7 @@ def render_modeling(report: Dict[str, Any]) -> None:
             for r in comp
         ]
     )
-    st.dataframe(cv_table, width="stretch", hide_index=True)
+    st.dataframe(cv_table, hide_index=True, **DF_WIDTH_KW)
 
     st.markdown("---")
     st.subheader("🧪 Eksperimen Penanganan Ketidakseimbangan Kelas (Original vs Class Weight vs SMOTE In-Fold)")
@@ -748,7 +822,7 @@ def render_modeling(report: Dict[str, Any]) -> None:
     imb = report["imbalance_experiment"]
     c_left, c_right = st.columns([1.25, 1])
     with c_left:
-        st.plotly_chart(plot_imbalance_experiment(imb), width="stretch")
+        st.plotly_chart(plot_imbalance_experiment(imb), **PLOTLY_WIDTH_KW)
     with c_right:
         imb_df = pd.DataFrame(
             [
@@ -763,7 +837,7 @@ def render_modeling(report: Dict[str, Any]) -> None:
                 for r in imb
             ]
         )
-        st.dataframe(imb_df, width="stretch", hide_index=True)
+        st.dataframe(imb_df, hide_index=True, **DF_WIDTH_KW)
         st.info(
             "**Temuan Empiris:** Pada dataset yang hampir seimbang (55:45), `SMOTE` maupun `class_weight='balanced'` "
             "memberikan performa CV yang sangat mirip dengan data asli (perbedaan tipis ~0,001–0,005). "
@@ -808,7 +882,7 @@ def render_evaluation(report: Dict[str, Any], test_preds: pd.DataFrame) -> None:
     )
 
     with tab_ovf:
-        st.plotly_chart(plot_overfitting_comparison(comp), width="stretch")
+        st.plotly_chart(plot_overfitting_comparison(comp), **PLOTLY_WIDTH_KW)
         st.write(
             "Perhatikan bagaimana regularisasi menjaga selisih (*gap*) antara **Training Accuracy**, **5-Fold CV Accuracy**, "
             "dan **Hold-Out Test Accuracy** tetap terkendali — berbeda dari versi proyek lama yang mengalami "
@@ -833,7 +907,7 @@ def render_evaluation(report: Dict[str, Any], test_preds: pd.DataFrame) -> None:
                 for r in comp
             ]
         )
-        st.dataframe(full_tbl, width="stretch", hide_index=True)
+        st.dataframe(full_tbl, hide_index=True, **DF_WIDTH_KW)
         st.info(
             f"🛡️ **Disiplin Anti-Test-Set-Selection-Leakage:** Meskipun pada 184 sampel Hold-Out Test Set "
             f"terdapat model lain yang kebetulan memperoleh Test ROC-AUC sedikit lebih tinggi akibat varians sampel kecil, "
@@ -848,7 +922,7 @@ def render_evaluation(report: Dict[str, Any], test_preds: pd.DataFrame) -> None:
         with c1:
             st.plotly_chart(
                 plot_confusion_matrix(tm["cm"], f"Confusion Matrix — {sel['name']} (Threshold Standar = 0.50)"),
-                width="stretch",
+                **PLOTLY_WIDTH_KW,
             )
             st.caption(
                 f"Pada threshold `0.50`: **{tm['cm']['tp']}** benar sakit (TP), **{tm['cm']['tn']}** benar normal (TN), "
@@ -860,7 +934,7 @@ def render_evaluation(report: Dict[str, Any], test_preds: pd.DataFrame) -> None:
                     scr["cm"],
                     f"Confusion Matrix — Mode Skrining OOF (Threshold = {scr['threshold']:.2f})",
                 ),
-                width="stretch",
+                **PLOTLY_WIDTH_KW,
             )
             st.caption(
                 f"Threshold skrining `{scr['threshold']:.2f}` (dikalibrasi **murni dari OOF X_train**, bukan X_test) "
@@ -882,17 +956,17 @@ def render_evaluation(report: Dict[str, Any], test_preds: pd.DataFrame) -> None:
                         "Support (n)": int(cr[lbl]["support"]),
                     }
                 )
-        st.dataframe(pd.DataFrame(cr_rows), width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(cr_rows), hide_index=True, **DF_WIDTH_KW)
 
     with tab_curves:
-        st.plotly_chart(plot_roc_curves(curves["roc_by_model"], sel["name"]), width="stretch")
+        st.plotly_chart(plot_roc_curves(curves["roc_by_model"], sel["name"]), **PLOTLY_WIDTH_KW)
         c_pr, c_cal = st.columns(2)
         with c_pr:
-            st.plotly_chart(plot_pr_curve(curves["best_pr_curve"], sel["name"]), width="stretch")
+            st.plotly_chart(plot_pr_curve(curves["best_pr_curve"], sel["name"]), **PLOTLY_WIDTH_KW)
         with c_cal:
             st.plotly_chart(
                 plot_calibration_curve(curves["best_calibration_curve"], sel["name"], tm["brier"]),
-                width="stretch",
+                **PLOTLY_WIDTH_KW,
             )
         st.caption(
             "**Brier Score** mengukur akurasi probabilitas prediksi (0 = sempurna, < 0,12 sangat baik). "
@@ -901,7 +975,7 @@ def render_evaluation(report: Dict[str, Any], test_preds: pd.DataFrame) -> None:
         )
 
     with tab_thr:
-        st.plotly_chart(plot_threshold_tradeoff(oof), width="stretch")
+        st.plotly_chart(plot_threshold_tradeoff(oof), **PLOTLY_WIDTH_KW)
         st.markdown(
             f"""
             **Mengapa Kalibrasi Threshold Menggunakan Out-of-Fold (OOF) `X_train`?**
@@ -911,12 +985,12 @@ def render_evaluation(report: Dict[str, Any], test_preds: pd.DataFrame) -> None:
               (OOF Recall = `{oof['oof_screening_recall']*100:.1f}%`, OOF Specificity = `{oof['oof_screening_specificity']*100:.1f}%`).
             """
         )
-        st.dataframe(pd.DataFrame(oof["threshold_sweep"]), width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(oof["threshold_sweep"]), hide_index=True, **DF_WIDTH_KW)
 
     with tab_fi:
         st.plotly_chart(
             plot_permutation_importance(report["permutation_importance"]),
-            width="stretch",
+            **PLOTLY_WIDTH_KW,
         )
         st.write(
             "**Permutation Feature Importance** mengukur seberapa besar penurunan ROC-AUC ketika nilai masing-masing "
@@ -931,11 +1005,14 @@ def render_evaluation(report: Dict[str, Any], test_preds: pd.DataFrame) -> None:
             ["False Negative (FN)", "False Positive (FP)", "True Positive (TP)", "True Negative (TN)"],
             default=["False Negative (FN)", "False Positive (FP)"],
         )
-        filtered_err = test_preds[test_preds["Outcome_Type"].isin(outcome_filter)].sort_values(
-            "Predicted_Probability", ascending=False
-        )
-        st.write(f"Menampilkan **{len(filtered_err)}** pasien:")
-        st.dataframe(filtered_err, width="stretch", hide_index=True)
+        if not outcome_filter:
+            st.info("Pilih minimal satu kategori hasil (FN, FP, TP, atau TN) untuk menampilkan data.")
+        else:
+            filtered_err = test_preds[test_preds["Outcome_Type"].isin(outcome_filter)].sort_values(
+                "Predicted_Probability", ascending=False
+            )
+            st.write(f"Menampilkan **{len(filtered_err)}** pasien:")
+            st.dataframe(filtered_err, hide_index=True, **DF_WIDTH_KW)
         st.caption(
             "Memeriksa kasus **False Negative (FN)** membantu tim medis memahami profil pasien yang sulit terdeteksi "
             "(misalnya pasien dengan `ST_Slope = Up` atau tanpa `ExerciseAngina` tetapi tetap memiliki penyempitan koroner)."
@@ -1072,7 +1149,7 @@ def render_prediction(model, report: Dict[str, Any]) -> None:
 
             col_g, col_res = st.columns([1.05, 1])
             with col_g:
-                st.plotly_chart(plot_risk_gauge(prob_hd, active_threshold), width="stretch")
+                st.plotly_chart(plot_risk_gauge(prob_hd, active_threshold), **PLOTLY_WIDTH_KW)
             with col_res:
                 st.subheader("Interpretasi Hasil Skrining")
                 if pred_label == 1:
@@ -1110,41 +1187,56 @@ def render_prediction(model, report: Dict[str, Any]) -> None:
 
         batch_df = None
         if uploaded_file is not None:
-            batch_df = pd.read_csv(uploaded_file)
+            try:
+                uploaded_file.seek(0)
+                batch_df = pd.read_csv(uploaded_file, encoding="utf-8-sig")
+            except UnicodeDecodeError:
+                uploaded_file.seek(0)
+                batch_df = pd.read_csv(uploaded_file, encoding="latin-1")
+            except Exception as exc:
+                st.error(f"Gagal membaca file CSV yang diunggah: {exc}")
+                batch_df = None
         elif use_sample:
             batch_df = load_test_predictions()[ALL_FEATURES + ["Actual_HeartDisease"]].head(15).copy()
 
         if batch_df is not None:
-            missing_cols = [c for c in ALL_FEATURES if c not in batch_df.columns]
-            if missing_cols:
-                st.error(f"Kolom wajib berikut tidak ditemukan di CSV: `{', '.join(missing_cols)}`")
+            batch_df.columns = [str(c).strip() for c in batch_df.columns]
+            if batch_df.empty:
+                st.warning("File CSV tidak memiliki baris data untuk diprediksi.")
             else:
-                probs = model.predict_proba(batch_df[ALL_FEATURES])[:, 1]
-                preds = (probs >= active_threshold).astype(int)
+                missing_cols = [c for c in ALL_FEATURES if c not in batch_df.columns]
+                if missing_cols:
+                    st.error(f"Kolom wajib berikut tidak ditemukan di CSV: `{', '.join(missing_cols)}`")
+                else:
+                    try:
+                        probs = model.predict_proba(batch_df[ALL_FEATURES])[:, 1]
+                        preds = (probs >= active_threshold).astype(int)
+                    except Exception as exc:
+                        st.error(f"Terjadi kesalahan saat memprediksi data batch: {exc}")
+                    else:
+                        result_df = batch_df.copy()
+                        result_df["Probabilitas_Risiko"] = np.round(probs, 4)
+                        result_df["Prediksi_HeartDisease"] = preds
+                        result_df["Kategori_Risiko"] = np.where(
+                            probs >= active_threshold,
+                            "Terindikasi (Tinggi)",
+                            np.where(probs >= 0.30, "Waspada (Sedang)", "Normal (Rendah)"),
+                        )
 
-                result_df = batch_df.copy()
-                result_df["Probabilitas_Risiko"] = np.round(probs, 4)
-                result_df["Prediksi_HeartDisease"] = preds
-                result_df["Kategori_Risiko"] = np.where(
-                    probs >= active_threshold,
-                    "Terindikasi (Tinggi)",
-                    np.where(probs >= 0.30, "Waspada (Sedang)", "Normal (Rendah)"),
-                )
+                        b1, b2, b3 = st.columns(3)
+                        b1.metric("Total Pasien Diprediksi", len(result_df))
+                        b2.metric("Terindikasi (Kelas 1)", int(preds.sum()), f"{preds.mean()*100:.1f}%")
+                        b3.metric("Normal (Kelas 0)", int((preds == 0).sum()), f"{(1-preds.mean())*100:.1f}%")
 
-                b1, b2, b3 = st.columns(3)
-                b1.metric("Total Pasien Diprediksi", len(result_df))
-                b2.metric("Terindikasi (Kelas 1)", int(preds.sum()), f"{preds.mean()*100:.1f}%")
-                b3.metric("Normal (Kelas 0)", int((preds == 0).sum()), f"{(1-preds.mean())*100:.1f}%")
+                        st.dataframe(result_df, hide_index=True, **DF_WIDTH_KW)
 
-                st.dataframe(result_df, width="stretch", hide_index=True)
-
-                csv_bytes = result_df.to_csv(index=False).encode("utf-8")
-                st.download_button(
-                    label="⬇️ Download Hasil Prediksi Batch (CSV)",
-                    data=csv_bytes,
-                    file_name="hasil_prediksi_penyakit_jantung.csv",
-                    mime="text/csv",
-                )
+                        csv_bytes = result_df.to_csv(index=False).encode("utf-8")
+                        st.download_button(
+                            label="⬇️ Download Hasil Prediksi Batch (CSV)",
+                            data=csv_bytes,
+                            file_name="hasil_prediksi_penyakit_jantung.csv",
+                            mime="text/csv",
+                        )
 
 
 # ------------------------------------------------------------------
@@ -1157,7 +1249,7 @@ def main() -> None:
     df = load_dataset()
     report = load_training_report()
     test_preds = load_test_predictions()
-    model = load_production_model()
+    model, model_source = load_production_model(report)
 
     with st.sidebar:
         st.title("❤️ Heart Disease ML")
@@ -1187,7 +1279,8 @@ def main() -> None:
         st.write(f"- 5-Fold CV ROC-AUC: **{sel['cv_metrics']['roc_auc']:.4f}**")
         st.write(f"- Hold-Out Test ROC-AUC: **{sel['test_metrics']['roc_auc']:.4f}**")
         st.write(f"- Hold-Out Test F1: **{sel['test_metrics']['f1']:.4f}**")
-        st.write(f"- sklearn: `{report['sklearn_version']}`")
+        st.write(f"- Sumber model: `{model_source}`")
+        st.write(f"- Runtime sklearn: `{sklearn.__version__}`")
         st.markdown(f"Dataset: [Kaggle fedesoriano]({DATASET_URL})")
 
     if page.startswith("🏠"):

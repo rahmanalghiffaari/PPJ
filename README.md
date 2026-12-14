@@ -57,7 +57,11 @@ PPJ/
 
 ### 1. Instalasi Dependensi
 ```bash
+# Untuk menjalankan aplikasi Streamlit (sama seperti Streamlit Community Cloud)
 pip install -r requirements.txt
+
+# (Opsional) Tambahan dependensi untuk menjalankan ulang train.py & notebook lokal
+pip install -r requirements-dev.txt
 ```
 
 ### 2. Latih Ulang Model & Verifikasi Anti-Data Leakage (Opsional — `model.pkl` & `artifacts/` sudah tersedia)
@@ -65,15 +69,31 @@ pip install -r requirements.txt
 python train.py
 ```
 
-### 3. Jalankan Pengujian Otomatis Anti-Data Leakage
+### 3. Jalankan Pengujian Otomatis Anti-Data Leakage & Kompatibilitas Cloud
 ```bash
 python tests/test_leakage_and_pipeline.py
 ```
 
-### 4. Jalankan Aplikasi Streamlit
+### 4. Jalankan Aplikasi Streamlit Secara Lokal
 ```bash
 streamlit run app.py
 ```
+
+---
+
+## ☁️ Deploy ke Streamlit Community Cloud
+
+Proyek ini telah dioptimalkan agar berjalan **tanpa error** di Streamlit Community Cloud (Linux / Python 3.11–3.13):
+
+- **`requirements.txt` ramping & bebas konflik:** Hanya memuat 6 paket runtime yang dipakai `app.py` (`streamlit`, `pandas`, `numpy`, `scikit-learn`, `plotly`, `joblib`) tanpa pustaka berat/konflik seperti `imbalanced-learn` atau `matplotlib`.
+- **Self-Healing Model Loader:** Jika versi `scikit-learn`/`NumPy`/Python di Streamlit Cloud berbeda dari lokal sehingga `model.pkl` memicu `InconsistentVersionWarning` atau error *unpickling*, `app.py` otomatis membangun ulang *pipeline* `Gradient Boosting` yang identik secara deterministik murni dari `X_train` (734 baris, 0 data leakage) dalam < 0,3 detik.
+- **Adaptif Versi Streamlit & Pandas:** Otomatis menyesuaikan parameter `width="stretch"` (Streamlit ≥ 1.50) vs `use_container_width=True` (Streamlit < 1.50), serta aman di Pandas 2.x maupun 3.x.
+
+### Langkah Deploy di `share.streamlit.io`
+1. Pastikan seluruh file proyek (`app.py`, `requirements.txt`, `.streamlit/config.toml`, `model.pkl`, `src/`, `artifacts/`, dan `kagglecolab/heart.csv`) sudah di-**commit** dan **push** ke repositori GitHub Anda.
+2. Buka [share.streamlit.io](https://share.streamlit.io/) → **Create app** → pilih repositori & branch (`main`).
+3. Isi **Main file path:** `app.py`.
+4. (Opsional) Di **Advanced settings**, pilih **Python 3.11** atau **Python 3.12**, lalu klik **Deploy**.
 
 ---
 

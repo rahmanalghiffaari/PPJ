@@ -1,0 +1,9 @@
+[theme]
+primaryColor = "#D93848"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"

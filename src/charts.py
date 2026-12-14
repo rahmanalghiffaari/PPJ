@@ -179,6 +179,8 @@ def plot_categorical_risk_rate(df: pd.DataFrame, feature: str) -> go.Figure:
 
 def plot_correlation_heatmap(df: pd.DataFrame) -> go.Figure:
     clean = df.copy()
+    clean["RestingBP"] = pd.to_numeric(clean["RestingBP"], errors="coerce").astype(float)
+    clean["Cholesterol"] = pd.to_numeric(clean["Cholesterol"], errors="coerce").astype(float)
     clean.loc[clean["RestingBP"] <= 0, "RestingBP"] = np.nan
     clean.loc[clean["Cholesterol"] <= 0, "Cholesterol"] = np.nan
     num_cols = ["Age", "RestingBP", "Cholesterol", "FastingBS", "MaxHR", "Oldpeak", "HeartDisease"]

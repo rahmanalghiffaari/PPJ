@@ -2,7 +2,7 @@
   "generated_at": "2026-12-15T02:04:50",
   "sklearn_version": "1.8.0",
   "data_audit": {
-    "source_file": "D:\\PPJ\\kagglecolab\\heart.csv",
+    "source_file": "kagglecolab/heart.csv",
     "raw_rows": 918,
     "duplicate_rows_removed": 0,
     "clean_rows": 918,
